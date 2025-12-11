@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LadenTreff Schichtplan</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Babel for in-browser compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    
+    <style>
+      body { font-family: 'Inter', sans-serif; }
+      ::-webkit-scrollbar { width: 8px; height: 8px; }
+      ::-webkit-scrollbar-track { background: #f1f5f9; }
+      ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+      ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+      
+      /* Animations */
+      @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+      .animate-fade-in { animation: fadeIn 0.5s ease-out forwards; }
+    </style>
+
+    <!-- Import Map: Maps imports to CDNs -->
+    <script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@18.2.0",
+    "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+    "lucide-react": "https://esm.sh/lucide-react@0.292.0",
+    "date-fns": "https://esm.sh/date-fns@2.30.0",
+    "@google/genai": "https://esm.sh/@google/genai@0.1.1",
+    "react-dom/": "https://aistudiocdn.com/react-dom@^19.2.1/",
+    "react/": "https://aistudiocdn.com/react@^19.2.1/"
+  }
+}
+</script>
+  </head>
+  <body>
+    <div id="root"></div>
+
+    <!-- Application Code -->
+    <script type="text/babel" data-type="module">
+      import React, { useState, useRef, useEffect } from 'react';
+      import ReactDOM from 'react-dom/client';
+      import { 
+        Calendar, LogOut, Users, CheckCircle, ArrowRight, ArrowLeft, Clock, ShieldCheck, 
+        ChevronLeft, ChevronRight, Plus, Briefcase, Copy, GripVertical, Check, X, 
+        Filter, User as UserIcon, AlertTriangle, ChevronDown, Shield, Mail, Trash2, Tag, Sparkles, Send, Bot 
+      } from 'lucide-react';
+      import { format, addDays, isSameDay, getHours, getMinutes, addWeeks } from 'date-fns';
+      import { GoogleGenAI } from "@google/genai";
+
+      // --- POLYFILL FOR PROCESS.ENV ---
+      if (typeof window !== 'undefined' && !window.process) {
+        window.process = { env: { API_KEY: '' } };
+      }
+
+      // --- TYPES ---
+      // (Interfaces are stripped by Babel, but kept here for structure/reference if you move back to TS)
+      const ShiftStatus = {
+        OPEN: 'OPEN',
+        ASSIGNED: 'ASSIGNED',
+        COMPLETED: 'COMPLETED'
+      };
+
+      // --- SERVICES ---
+      const getAiClient = () => {
+        const apiKey = process.env.API_KEY;
+        if (!apiKey) {
+          // console.warn("API_KEY is missing. AI features will not work.");
+          return null;
+        }
+        return new GoogleGenAI({ apiKey });
+      };
+
+      const askShiftAssistant = async (query, currentShifts, users) => {
+        const ai = getAiClient();
+        if (!ai) return "Ich kann gerade nicht auf mein Wissen zugreifen (API Key fehlt).";
+
+        const shiftContext = currentShifts.map(s => 
+          `- ${s.title} (${s.roleRequired}): ${s.start.toLocaleString('de-DE')} bis ${s.end.toLocaleString('de-DE')} [Status: ${s.status}] ${s.assignedTo ? `Zugewiesen an: ${users.find(u => u.id === s.assignedTo)?.name}` : 'Unbesetzt'}`
+        ).join('\n');
+
+        const systemInstruction = `
+          Du bist LadenTreff Schichtplan AI.
+          Kontext aktueller Dienstplan:
+          ${shiftContext}
+          Antworte immer auf Deutsch.
+        `;
+
+        try {
+          const response = await ai.models.generateContent({
+            model: "gemini-2.5-flash",
+            contents: query,
+            config: { systemInstruction },
+          });
+          return response.text || "Ich konnte keine Antwort generieren.";
+        } catch (error) {
+          console.error("Gemini API Error:", error);
+          return "Entschuldigung, Fehler beim Abrufen der Antwort.";
+        }
+      };
+
+      // --- UI COMPONENTS ---
+
+      const Button = ({ variant = 'primary', size = 'md', className = '', children, ...props }) => {
+        const baseStyles = "inline-flex items-center justify-center font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:pointer-events-none rounded-lg";
+        const variants = {
+          primary: "bg-[#43bdcb] text-white hover:bg-[#3598a3] focus:ring-[#43bdcb] shadow-sm",
+          secondary: "bg-slate-800 text-white hover:bg-slate-900 focus:ring-slate-500 shadow-sm",
+          outline: "border border-slate-300 bg-transparent hover:bg-slate-50 text-slate-700 focus:ring-slate-500",
+          ghost: "bg-transparent hover:bg-slate-100 text-slate-700 focus:ring-slate-500",
+        };
+        const sizes = {
+          sm: "h-8 px-3 text-sm",
+          md: "h-10 px-4 py-2",
+          lg: "h-12 px-6 text-lg",
+        };
+        return (
+          <button className={`${baseStyles} ${variants[variant]} ${sizes[size]} ${className}`} {...props}>
+            {children}
+          </button>
+        );
+      };
+
+      // --- FEATURE COMPONENTS ---
+
+      const Header = ({ user, onLogout, currentView, onNavigate }) => {
+        return (
+          <header className="sticky top-0 z-50 w-full bg-white border-b border-slate-200 shadow-sm">
+            <div className="container mx-auto px-4 md:px-6 h-16 flex items-center justify-between">
+              <div className="flex items-center gap-8">
+                <div className="flex items-center gap-2 cursor-pointer" onClick={() => onNavigate('schedule')}>
+                  <div className="bg-blue-600 p-1.5 rounded-lg shadow-sm">
+                    <Calendar className="h-6 w-6 text-white" />
+                  </div>
+                  <span className="text-xl font-bold text-slate-900 tracking-tight hidden sm:block">LadenTreff Schichtplan</span>
+                  <span className="text-xl font-bold text-slate-900 tracking-tight sm:hidden">LadenTreff</span>
+                </div>
+                {user?.role === 'admin' && (
+                  <nav className="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+                    <button onClick={() => onNavigate('schedule')} className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${currentView === 'schedule' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'}`}>Dienstplan</button>
+                    <button onClick={() => onNavigate('team')} className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${currentView === 'team' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'}`}>Team</button>
+                  </nav>
+                )}
+              </div>
+              {user && (
+                <div className="flex items-center gap-4">
+                   <div className="hidden md:flex flex-col items-end mr-2">
+                      <span className="text-sm font-semibold text-slate-800">{user.name}</span>
+                      <span className="text-xs text-slate-500 capitalize bg-slate-100 px-2 rounded-full">{user.role === 'admin' ? 'Administrator' : 'Mitarbeiter'}</span>
+                   </div>
+                   <img src={user.avatar} alt={user.name} className="w-9 h-9 rounded-full border border-slate-200 shadow-sm" />
+                   <div className="h-6 w-px bg-slate-200 mx-1"></div>
+                   <button onClick={onLogout} className="text-slate-500 hover:text-red-600 transition-colors p-2 rounded-lg hover:bg-slate-50" title="Abmelden">
+                     <LogOut size={20} />
+                   </button>
+                </div>
+              )}
+            </div>
+          </header>
+        );
+      };
+
+      const LandingHero = ({ onGetStarted }) => {
+        return (
+          <div className="flex flex-col">
+            <section className="pt-20 pb-32 px-4 md:px-6 bg-gradient-to-b from-blue-50/50 to-white">
+              <div className="container mx-auto max-w-6xl text-center">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-100 text-blue-700 text-sm font-medium mb-8 animate-fade-in">
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500"></span>
+                  </span>
+                  Effiziente Teamplanung
+                </div>
+                <h1 className="text-4xl md:text-6xl lg:text-7xl font-bold text-slate-900 tracking-tight mb-6 max-w-4xl mx-auto leading-tight">
+                  Personalplanung <br/><span className="text-blue-600">einfach gemacht.</span>
+                </h1>
+                <p className="text-lg md:text-xl text-slate-600 mb-10 max-w-2xl mx-auto leading-relaxed">
+                  Erstellen Sie Dienstpläne, erfassen Sie Zeiten und kommunizieren Sie mit Ihrem Team an einem Ort.
+                </p>
+                <div className="flex flex-col sm:flex-row items-center justify-center gap-4 mb-16">
+                  <Button onClick={onGetStarted} size="lg" className="w-full sm:w-auto gap-2">Kostenlos starten <ArrowRight size={18} /></Button>
+                  <Button variant="outline" size="lg" className="w-full sm:w-auto">Demo ansehen</Button>
+                </div>
+                {/* Visual Placeholder */}
+                <div className="relative mx-auto max-w-5xl rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden aspect-[16/9] sm:aspect-[16/8]">
+                  <div className="absolute inset-0 bg-slate-50 flex items-center justify-center opacity-50">
+                     <div className="grid grid-cols-7 gap-4 p-8 w-full h-full">
+                       {[...Array(7)].map((_, i) => <div key={i} className="bg-slate-100 rounded border border-slate-200"></div>)}
+                     </div>
+                  </div>
+                  <div className="absolute inset-0 flex items-center justify-center">
+                    <Button onClick={onGetStarted} variant="primary" className="shadow-xl scale-110">Live-App ausprobieren</Button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        );
+      };
+
+      const AiAssistant = ({ shifts, users }) => {
+        const [isOpen, setIsOpen] = useState(false);
+        const [input, setInput] = useState('');
+        const [messages, setMessages] = useState([{ id: 'welcome', role: 'model', text: 'Hallo! Ich kann dir helfen, den Dienstplan zu analysieren.', timestamp: new Date() }]);
+        const [isLoading, setIsLoading] = useState(false);
+        const scrollRef = useRef(null);
+
+        useEffect(() => {
+          if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }, [messages, isOpen]);
+
+        const handleSend = async () => {
+          if (!input.trim() || isLoading) return;
+          const userMsg = { id: Date.now().toString(), role: 'user', text: input, timestamp: new Date() };
+          setMessages(prev => [...prev, userMsg]);
+          setInput('');
+          setIsLoading(true);
+
+          const responseText = await askShiftAssistant(userMsg.text, shifts, users);
+          const botMsg = { id: (Date.now() + 1).toString(), role: 'model', text: responseText, timestamp: new Date() };
+          
+          setMessages(prev => [...prev, botMsg]);
+          setIsLoading(false);
+        };
+
+        return (
+          <>
+            <button onClick={() => setIsOpen(true)} className={`fixed bottom-6 right-6 z-40 bg-gradient-to-r from-blue-600 to-indigo-600 text-white p-4 rounded-full shadow-lg hover:shadow-xl hover:scale-105 transition-all duration-300 ${isOpen ? 'hidden' : 'flex'}`}>
+              <Sparkles size={24} />
+            </button>
+            {isOpen && (
+              <div className="fixed bottom-6 right-6 z-50 w-[90vw] md:w-[400px] h-[500px] bg-white rounded-2xl shadow-2xl flex flex-col border border-slate-200 overflow-hidden animate-fade-in">
+                <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center text-blue-600"><Bot size={18} /></div>
+                    <div><h3 className="font-semibold text-slate-800 text-sm">Planungs-KI</h3></div>
+                  </div>
+                  <button onClick={() => setIsOpen(false)} className="text-slate-400 hover:text-slate-600"><X size={20} /></button>
+                </div>
+                <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/50" ref={scrollRef}>
+                  {messages.map((msg) => (
+                    <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                      <div className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${msg.role === 'user' ? 'bg-blue-600 text-white rounded-br-none' : 'bg-white border border-slate-200 text-slate-700 shadow-sm rounded-bl-none'}`}>
+                        {msg.text}
+                      </div>
+                    </div>
+                  ))}
+                  {isLoading && <div className="text-xs text-slate-400 ml-2">Tippt...</div>}
+                </div>
+                <div className="p-3 bg-white border-t border-slate-200">
+                  <div className="flex items-center gap-2 bg-slate-100 rounded-full px-4 py-2">
+                    <input type="text" placeholder="Frag etwas..." className="flex-1 bg-transparent border-none outline-none text-sm" value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleSend()} />
+                    <button onClick={handleSend} disabled={!input.trim() || isLoading} className="text-blue-600 p-1"><Send size={18} /></button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
+        );
+      };
+
+      const LoginScreen = ({ users, onLogin, onRegister, onBack }) => {
+        const [isRegistering, setIsRegistering] = useState(false);
+        const [newName, setNewName] = useState('');
+        const [newEmail, setNewEmail] = useState('');
+        const [newRole, setNewRole] = useState('employee');
+
+        const handleRegisterSubmit = (e) => {
+          e.preventDefault();
+          if (!newName) return;
+          const newUser = {
+              id: `u-${Date.now()}`,
+              name: newName,
+              email: newEmail,
+              role: newRole,
+              jobTitle: newRole === 'admin' ? 'Management' : 'Mitarbeiter',
+              avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(newName)}`
+          };
+          onRegister(newUser);
+        };
+
+        return (
+          <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4 relative">
+            <div className="absolute top-4 left-4"><button onClick={onBack} className="flex items-center gap-2 text-slate-500 hover:text-slate-800 bg-white/50 px-3 py-2 rounded-lg"><ArrowLeft size={16} /> Zurück</button></div>
+            <div className="mb-8 text-center animate-fade-in">
+              <div className="bg-blue-600 p-3 rounded-2xl inline-flex mb-4 shadow-lg shadow-blue-600/20"><Users className="h-8 w-8 text-white" /></div>
+              <h1 className="text-3xl font-bold text-slate-900">Willkommen bei LadenTreff</h1>
+              <p className="text-slate-500 mt-2">Wähle ein Profil</p>
+            </div>
+            <div className="grid md:grid-cols-2 gap-6 w-full max-w-2xl animate-fade-in">
+              {['admin', 'employee'].map(roleType => (
+                <div key={roleType} className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 hover:shadow-md transition-all">
+                  <div className="flex items-center gap-3 mb-6 pb-4 border-b border-slate-100">
+                    <div className={`p-2 rounded-lg ${roleType === 'admin' ? 'bg-indigo-50 text-indigo-600' : 'bg-emerald-50 text-emerald-600'}`}>
+                      {roleType === 'admin' ? <Shield size={24} /> : <Users size={24} />}
+                    </div>
+                    <div>
+                      <h3 className="font-semibold text-slate-900 capitalize">{roleType === 'admin' ? 'Verwaltung' : 'Mitarbeiter'}</h3>
+                    </div>
+                  </div>
+                  <div className="space-y-3 max-h-[300px] overflow-y-auto">
+                    {users.filter(u => u.role === roleType).map(user => (
+                      <button key={user.id} onClick={() => onLogin(user)} className="w-full flex items-center gap-3 p-3 rounded-xl hover:bg-slate-50 border border-transparent hover:border-slate-200 transition-all text-left">
+                        <img src={user.avatar} alt={user.name} className="w-10 h-10 rounded-full border border-slate-200" />
+                        <div><div className="font-medium text-slate-900">{user.name}</div><div className="text-xs text-slate-500">{user.jobTitle}</div></div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="mt-8"><button onClick={() => setIsRegistering(true)} className="text-slate-500 hover:text-blue-600 text-sm font-medium flex items-center gap-2"><Plus size={16} /> Neuen Account erstellen</button></div>
+            
+            {isRegistering && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
+                 <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 relative">
+                    <button onClick={() => setIsRegistering(false)} className="absolute top-4 right-4 text-slate-400"><X size={20} /></button>
+                    <h3 className="font-bold text-xl text-slate-800 mb-4">Account erstellen</h3>
+                    <form onSubmit={handleRegisterSubmit} className="space-y-4">
+                       <input type="text" value={newName} onChange={e => setNewName(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Name" required />
+                       <input type="email" value={newEmail} onChange={e => setNewEmail(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Email" />
+                       <div className="flex gap-2">
+                          <button type="button" onClick={() => setNewRole('admin')} className={`flex-1 p-2 border rounded-lg ${newRole === 'admin' ? 'bg-blue-50 border-blue-500' : ''}`}>Admin</button>
+                          <button type="button" onClick={() => setNewRole('employee')} className={`flex-1 p-2 border rounded-lg ${newRole === 'employee' ? 'bg-emerald-50 border-emerald-500' : ''}`}>Mitarbeiter</button>
+                       </div>
+                       <Button type="submit" className="w-full">Registrieren</Button>
+                    </form>
+                 </div>
+              </div>
+            )}
+          </div>
+        );
+      };
+
+      const TeamManagement = ({ users, roles, onAddUser, onAddRole, onDeleteRole }) => {
+        const [newName, setNewName] = useState('');
+        const [newEmail, setNewEmail] = useState('');
+        const [newJobTitle, setNewJobTitle] = useState('');
+        const [newRoleName, setNewRoleName] = useState('');
+        const [newRoleColor, setNewRoleColor] = useState('blue');
+
+        const COLORS = [
+          { value: 'red', class: 'bg-red-500' }, { value: 'green', class: 'bg-green-500' },
+          { value: 'blue', class: 'bg-blue-500' }, { value: 'orange', class: 'bg-orange-500' },
+          { value: 'purple', class: 'bg-purple-500' }, { value: 'slate', class: 'bg-slate-500' }
+        ];
+
+        const handleInvite = (e) => {
+          e.preventDefault();
+          if (!newName || !newEmail) return;
+          const newUser = {
+            id: `u-${Date.now()}`,
+            name: newName,
+            email: newEmail,
+            role: 'employee',
+            jobTitle: newJobTitle || roles[0]?.name || 'Mitarbeiter',
+            avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(newName)}`,
+          };
+          onAddUser(newUser);
+          setNewName(''); setNewEmail('');
+        };
+
+        const handleCreateRole = (e) => {
+          e.preventDefault();
+          if (!newRoleName) return;
+          onAddRole({ id: `r-${Date.now()}`, name: newRoleName, color: newRoleColor });
+          setNewRoleName('');
+        };
+
+        return (
+          <div className="container mx-auto max-w-6xl p-6 space-y-8">
+            <div className="flex justify-between border-b pb-6">
+               <h1 className="text-2xl font-bold">Team & Rollen</h1>
+               <div className="flex gap-2 text-sm"><span className="bg-blue-50 px-3 py-1 rounded">{users.length} User</span><span className="bg-slate-100 px-3 py-1 rounded">{roles.length} Rollen</span></div>
+            </div>
+            <div className="grid lg:grid-cols-12 gap-8">
+              <div className="lg:col-span-4 space-y-6">
+                 <div className="bg-white p-6 rounded-2xl border shadow-sm">
+                    <h2 className="font-semibold mb-4">Mitglied einladen</h2>
+                    <form onSubmit={handleInvite} className="space-y-4">
+                      <input type="text" value={newName} onChange={e => setNewName(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Name" required />
+                      <input type="email" value={newEmail} onChange={e => setNewEmail(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Email" required />
+                      <select value={newJobTitle} onChange={e => setNewJobTitle(e.target.value)} className="w-full px-3 py-2 border rounded-lg bg-white">
+                        <option value="" disabled>Rolle wählen...</option>
+                        {roles.map(r => <option key={r.id} value={r.name}>{r.name}</option>)}
+                      </select>
+                      <Button type="submit" className="w-full">Einladen</Button>
+                    </form>
+                 </div>
+                 <div className="bg-white p-6 rounded-2xl border shadow-sm">
+                    <h2 className="font-semibold mb-4">Rolle erstellen</h2>
+                    <form onSubmit={handleCreateRole} className="space-y-4">
+                        <input type="text" value={newRoleName} onChange={e => setNewRoleName(e.target.value)} className="w-full px-3 py-2 border rounded-lg" placeholder="Rollenname" required />
+                        <div className="flex flex-wrap gap-2">
+                            {COLORS.map(c => (
+                                <button key={c.value} type="button" onClick={() => setNewRoleColor(c.value)} className={`w-6 h-6 rounded-full ${c.class} ${newRoleColor === c.value ? 'ring-2 ring-offset-1 ring-slate-800' : ''}`} />
+                            ))}
+                        </div>
+                        <Button type="submit" variant="secondary" className="w-full">Erstellen</Button>
+                    </form>
+                 </div>
+              </div>
+              <div className="lg:col-span-8">
+                 <h3 className="font-bold mb-4">Mitarbeiterliste</h3>
+                 <div className="bg-white rounded-2xl border overflow-hidden">
+                    <table className="w-full text-left">
+                        <thead className="bg-slate-50 border-b text-xs font-bold text-slate-500 uppercase"><tr><th className="px-6 py-4">Name</th><th className="px-6 py-4">Rolle</th><th className="px-6 py-4">Zugriff</th></tr></thead>
+                        <tbody className="divide-y">
+                        {users.map(user => (
+                            <tr key={user.id} className="hover:bg-slate-50">
+                            <td className="px-6 py-4 flex items-center gap-3"><img src={user.avatar} className="w-8 h-8 rounded-full" /> <div><div className="font-bold">{user.name}</div><div className="text-xs text-slate-500">{user.email}</div></div></td>
+                            <td className="px-6 py-4"><span className="px-2 py-1 rounded bg-slate-100 text-xs font-medium">{user.jobTitle}</span></td>
+                            <td className="px-6 py-4"><span className="px-2 py-1 rounded bg-slate-100 text-xs font-medium capitalize">{user.role}</span></td>
+                            </tr>
+                        ))}
+                        </tbody>
+                    </table>
+                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      const ScheduleApp = ({ user, users, shifts, roles, onUpdateShift, onAddShift, onCopyWeek }) => {
+        const TODAY = new Date();
+        const getStartOfWeek = (d) => {
+          const date = new Date(d);
+          const day = date.getDay();
+          const diff = (day === 0 ? -6 : 1) - day;
+          date.setDate(date.getDate() + diff);
+          date.setHours(0,0,0,0);
+          return date;
+        };
+
+        const [currentWeekStart, setCurrentWeekStart] = useState(getStartOfWeek(TODAY));
+        const [filterType, setFilterType] = useState('all');
+        const [editingShift, setEditingShift] = useState(null);
+        const [draggedShiftId, setDraggedShiftId] = useState(null);
+
+        const weekDays = [...Array(7)].map((_, i) => addDays(currentWeekStart, i));
+        
+        const filteredShifts = shifts.filter(s => {
+          if (user.role === 'admin') return true;
+          if (filterType === 'my') return s.assignedTo === user.id;
+          if (filterType === 'open') return s.status === ShiftStatus.OPEN;
+          return true;
+        });
+
+        const handleAddShiftForDay = (day) => {
+          onAddShift({
+              id: `s-${Date.now()}`,
+              title: 'Neue Schicht',
+              start: new Date(day.setHours(9,0)),
+              end: new Date(day.setHours(17,0)),
+              roleRequired: roles[0]?.name || 'Mitarbeiter',
+              status: ShiftStatus.OPEN,
+              color: ''
+          });
+        };
+
+        const getRoleColorClass = (roleName) => {
+            const role = roles.find(r => r.name === roleName);
+            const c = role?.color || 'slate';
+            const map = {
+                red: 'border-red-200 bg-red-50 text-red-800',
+                green: 'border-green-200 bg-green-50 text-green-800',
+                blue: 'border-blue-200 bg-blue-50 text-blue-800',
+                orange: 'border-orange-200 bg-orange-50 text-orange-800',
+                purple: 'border-purple-200 bg-purple-50 text-purple-800',
+                slate: 'border-slate-200 bg-slate-50 text-slate-800'
+            };
+            return map[c] || map.slate;
+        };
+
+        const onDrop = (e, targetDate) => {
+            if (user.role !== 'admin' || !draggedShiftId) return;
+            e.preventDefault();
+            const originalShift = shifts.find(s => s.id === draggedShiftId);
+            if (!originalShift) return;
+            const duration = originalShift.end.getTime() - originalShift.start.getTime();
+            const newStart = new Date(targetDate);
+            newStart.setHours(originalShift.start.getHours(), originalShift.start.getMinutes());
+            onUpdateShift({ ...originalShift, start: newStart, end: new Date(newStart.getTime() + duration) });
+            setDraggedShiftId(null);
+        };
+
+        return (
+          <div className="min-h-[calc(100vh-64px)] bg-slate-50 flex flex-col">
+            <div className="bg-white border-b px-8 py-4 sticky top-0 z-10">
+               <div className="flex justify-between items-center">
+                  <div className="flex items-center gap-4">
+                     <h2 className="text-xl font-bold">Wochenplan</h2>
+                     {user.role === 'employee' && (
+                        <div className="flex bg-slate-100 p-1 rounded-lg">
+                           {['all', 'my', 'open'].map(ft => (
+                             <button key={ft} onClick={() => setFilterType(ft)} className={`px-4 py-1 text-sm rounded ${filterType === ft ? 'bg-white shadow' : ''}`}>{ft === 'all' ? 'Alle' : ft === 'my' ? 'Meine' : 'Offen'}</button>
+                           ))}
+                        </div>
+                     )}
+                  </div>
+                  <div className="flex gap-2">
+                     <button onClick={() => setCurrentWeekStart(getStartOfWeek(TODAY))} className="px-3 py-1 border rounded">Heute</button>
+                     <div className="flex border rounded items-center">
+                        <button onClick={() => setCurrentWeekStart(addDays(currentWeekStart, -7))} className="p-1"><ChevronLeft size={16}/></button>
+                        <span className="px-2 text-sm font-bold w-32 text-center">{format(currentWeekStart, 'd. MMM')} - {format(addDays(currentWeekStart, 6), 'd. MMM')}</span>
+                        <button onClick={() => setCurrentWeekStart(addDays(currentWeekStart, 7))} className="p-1"><ChevronRight size={16}/></button>
+                     </div>
+                  </div>
+               </div>
+            </div>
+            
+            <div className="flex-1 overflow-x-auto p-4">
+               <div className="min-w-[1000px] grid grid-cols-7 gap-4">
+                  {weekDays.map((day, i) => (
+                     <div key={i} className="flex flex-col gap-2">
+                        <div className={`text-center font-bold ${isSameDay(day, TODAY) ? 'text-blue-600' : 'text-slate-500'}`}>{format(day, 'EEE d.')}</div>
+                        <div 
+                            onDragOver={e => e.preventDefault()} 
+                            onDrop={e => onDrop(e, day)}
+                            className="bg-white rounded-lg border min-h-[500px] p-2 flex flex-col gap-2"
+                        >
+                           {filteredShifts.filter(s => isSameDay(s.start, day)).map(shift => (
+                              <div 
+                                key={shift.id} 
+                                draggable={user.role === 'admin'}
+                                onDragStart={e => { if(user.role==='admin') setDraggedShiftId(shift.id)}}
+                                onClick={() => user.role === 'admin' && setEditingShift(shift)}
+                                className={`p-2 rounded border text-sm cursor-pointer hover:shadow-md transition-all ${getRoleColorClass(shift.roleRequired)} ${shift.status === ShiftStatus.OPEN ? 'border-dashed border-2' : ''}`}
+                              >
+                                 <div className="font-bold flex justify-between">{shift.roleRequired} {user.role === 'admin' && <GripVertical size={12}/>}</div>
+                                 <div className="text-xs opacity-75">{format(shift.start, 'HH:mm')} - {format(shift.end, 'HH:mm')}</div>
+                                 {shift.assignedTo ? (
+                                    <div className="mt-1 flex items-center gap-1 text-xs"><img src={users.find(u => u.id === shift.assignedTo)?.avatar} className="w-4 h-4 rounded-full"/> {users.find(u => u.id === shift.assignedTo)?.name.split(' ')[0]}</div>
+                                 ) : (
+                                    <div className="mt-1 text-xs font-bold text-center bg-white/50 rounded">{user.role === 'employee' ? <button onClick={e => {e.stopPropagation(); onUpdateShift({...shift, assignedTo: user.id, status: ShiftStatus.ASSIGNED})}}>Bewerben</button> : 'OFFEN'}</div>
+                                 )}
+                              </div>
+                           ))}
+                           {user.role === 'admin' && <button onClick={() => handleAddShiftForDay(day)} className="mt-auto border-2 border-dashed rounded p-2 text-slate-400 hover:text-blue-500 hover:border-blue-500"><Plus className="mx-auto" /></button>}
+                        </div>
+                     </div>
+                  ))}
+               </div>
+            </div>
+
+            {editingShift && (
+               <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm">
+                  <div className="bg-white p-6 rounded-xl w-96">
+                     <h3 className="font-bold mb-4">Schicht bearbeiten</h3>
+                     <div className="space-y-4">
+                        <select value={editingShift.roleRequired} onChange={e => setEditingShift({...editingShift, roleRequired: e.target.value})} className="w-full border p-2 rounded">
+                           {roles.map(r => <option key={r.id} value={r.name}>{r.name}</option>)}
+                        </select>
+                        <div className="flex gap-2">
+                           <input type="time" value={format(editingShift.start, 'HH:mm')} onChange={e => {
+                              const [h,m] = e.target.value.split(':');
+                              const d = new Date(editingShift.start); d.setHours(h); d.setMinutes(m);
+                              setEditingShift({...editingShift, start: d});
+                           }} className="border p-2 rounded w-full"/>
+                           <input type="time" value={format(editingShift.end, 'HH:mm')} onChange={e => {
+                              const [h,m] = e.target.value.split(':');
+                              const d = new Date(editingShift.end); d.setHours(h); d.setMinutes(m);
+                              setEditingShift({...editingShift, end: d});
+                           }} className="border p-2 rounded w-full"/>
+                        </div>
+                        <select value={editingShift.assignedTo || ''} onChange={e => setEditingShift({...editingShift, assignedTo: e.target.value || undefined})} className="w-full border p-2 rounded">
+                           <option value="">Offen</option>
+                           {users.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+                        </select>
+                        <div className="flex gap-2 pt-2">
+                           <Button onClick={() => setEditingShift(null)} variant="ghost" className="flex-1">Abbrechen</Button>
+                           <Button onClick={() => {
+                              onUpdateShift({...editingShift, status: editingShift.assignedTo ? ShiftStatus.ASSIGNED : ShiftStatus.OPEN});
+                              setEditingShift(null);
+                           }} className="flex-1">Speichern</Button>
+                        </div>
+                     </div>
+                  </div>
+               </div>
+            )}
+          </div>
+        );
+      };
+
+      // --- MAIN APP ---
+
+      const App = () => {
+        const INITIAL_ROLES = [
+          { id: 'r1', name: 'Vollzeit', color: 'red' }, { id: 'r2', name: 'Freiwillige', color: 'green' },
+          { id: 'r3', name: 'Bäcker', color: 'blue' }, { id: 'r4', name: 'Barista', color: 'orange' },
+          { id: 'r5', name: 'Service', color: 'purple' }
+        ];
+
+        const INITIAL_USERS = [
+          { id: 'u1', name: 'Alice Müller', email: 'alice@ladentreff.de', role: 'admin', jobTitle: 'Vollzeit', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=Alice' },
+          { id: 'u2', name: 'Bob Schmidt', email: 'bob@ladentreff.de', role: 'employee', jobTitle: 'Bäcker', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=Bob' },
+          { id: 'u3', name: 'Charlie Weber', email: 'charlie@ladentreff.de', role: 'employee', jobTitle: 'Vollzeit', avatar: 'https://api.dicebear.com/7.x/avataaars/svg?seed=Charlie' },
+        ];
+
+        const [user, setUser] = useState(null);
+        const [showLanding, setShowLanding] = useState(true);
+        const [users, setUsers] = useState(INITIAL_USERS);
+        const [shifts, setShifts] = useState([]);
+        const [roles, setRoles] = useState(INITIAL_ROLES);
+        const [currentView, setCurrentView] = useState('schedule');
+
+        const handleLogin = (u) => { setUser(u); setShowLanding(false); setCurrentView('schedule'); };
+        const handleLogout = () => { setUser(null); setShowLanding(true); };
+
+        return (
+          <div className="min-h-screen bg-white text-slate-900">
+            {user ? (
+              <>
+                <Header user={user} onLogout={handleLogout} currentView={currentView} onNavigate={setCurrentView} />
+                <div className="animate-fade-in">
+                  {currentView === 'schedule' ? (
+                    <ScheduleApp 
+                      user={user} users={users} shifts={shifts} roles={roles} 
+                      onUpdateShift={s => setShifts(prev => prev.map(old => old.id === s.id ? s : old))} 
+                      onAddShift={s => setShifts(prev => [...prev, s])}
+                      onCopyWeek={() => {}} 
+                    />
+                  ) : (
+                    <TeamManagement users={users} roles={roles} onAddUser={u => setUsers([...users, u])} onAddRole={r => setRoles([...roles, r])} onDeleteRole={id => setRoles(roles.filter(r => r.id !== id))} />
+                  )}
+                </div>
+                <AiAssistant shifts={shifts} users={users} />
+              </>
+            ) : showLanding ? (
+              <LandingHero onGetStarted={() => setShowLanding(false)} />
+            ) : (
+              <LoginScreen users={users} onLogin={handleLogin} onRegister={u => { setUsers([...users, u]); handleLogin(u); }} onBack={() => setShowLanding(true)} />
+            )}
+          </div>
+        );
+      };
+
+      // --- MOUNT ---
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
